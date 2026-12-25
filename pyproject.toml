@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quizradar-ai"
+version = "0.2.0"
+description = "Assistant OCR + LLM local pour les questions de quiz depuis une caméra ou l'écran."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "TCHAMBA HILAIRE RODIN" }]
+dependencies = [
+  "opencv-python",
+  "pytesseract",
+  "llama-cpp-python",
+  "mss",
+  "numpy",
+]
+
+[project.optional-dependencies]
+dev = []
+
+[project.scripts]
+quizradar = "quizradar.cli:main"
+
+[tool.setuptools]
+packages = ["quizradar"]
