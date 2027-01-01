@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import Config
 from .llm import NoopBackend, build_backend
-from .ocr import extract_words, is_mcq, is_question, normalize_text, parse_mcq
+from .ocr import extract_words, extract_words_with_confidence, is_mcq, is_question, normalize_text, parse_mcq, postprocess_text, preprocess_image, rotate_image, ocr_best_effort
 
 
 @dataclass
@@ -65,6 +65,12 @@ def _ensure_db(path: str) -> None:
             )
             """
         )
+        # migration douce: ajouter colonnes si absentes
+        cols = {row[1] for row in con.execute("PRAGMA table_info(qa_history)")}
+        if "confidence" not in cols:
+            con.execute("ALTER TABLE qa_history ADD COLUMN confidence REAL")
+        if "kind" not in cols:
+            con.execute("ALTER TABLE qa_history ADD COLUMN kind TEXT")
         con.commit()
 
 
@@ -73,8 +79,8 @@ def _save_record_db(path: str, record: dict[str, Any]) -> None:
     with sqlite3.connect(path) as con:
         con.execute(
             """
-            INSERT INTO qa_history (ts, session, source, backend, model, mode, question, answer, cached, latency_ms, parsed_mcq)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO qa_history (ts, session, source, backend, model, mode, question, answer, cached, latency_ms, parsed_mcq, confidence, kind)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record.get("ts"),
@@ -88,6 +94,8 @@ def _save_record_db(path: str, record: dict[str, Any]) -> None:
                 1 if record.get("cached") else 0,
                 int(record.get("latency_ms") or 0),
                 json.dumps(record.get("parsed_mcq"), ensure_ascii=False) if record.get("parsed_mcq") else None,
+                float(record.get("confidence") or 0.0),
+                record.get("kind"),
             ),
         )
         con.commit()
@@ -96,6 +104,25 @@ def _save_record_db(path: str, record: dict[str, Any]) -> None:
 def _cache_key(text: str) -> str:
     normalized = normalize_text(text).lower()
     return hashlib.sha1(normalized.encode("utf-8")).hexdigest()
+
+
+def _load_cache(path: str) -> dict[str, str]:
+    p = Path(path)
+    if not path or not p.exists():
+        return {}
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_cache(path: str, cache: dict[str, str]) -> None:
+    if not path:
+        return
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _parse_screen_source(source: str) -> int | None:
@@ -110,70 +137,167 @@ def _parse_screen_source(source: str) -> int | None:
     return None
 
 
-def _run_image_mode(config: Config, session: str, cv2: Any, pytesseract: Any) -> Stats:
-    backend = NoopBackend(config) if config.dry_run else build_backend(config)
-    stats = Stats()
-    image = cv2.imread(config.image_path)
-    if image is None:
-        raise RuntimeError(f"Impossible de lire l'image: {config.image_path}")
-
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    gray = cv2.GaussianBlur(gray, (3, 3), 0)
-    gray = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+def _ocr_image(image: Any, config: Config, pytesseract: Any):
+    image = rotate_image(image, getattr(config, "rotate", 0))
     try:
-        data = pytesseract.image_to_data(gray, lang=config.lang, output_type=pytesseract.Output.DICT)
+        text, boxes, conf, used_mode = ocr_best_effort(
+            image, pytesseract, config.lang, config.min_conf,
+            preprocess=config.preprocess, auto_retry=getattr(config, "auto_retry_ocr", True),
+        )
     except pytesseract.TesseractNotFoundError as exc:
         raise RuntimeError("Tesseract OCR introuvable. Installe-le et vérifie que `tesseract` est dans le PATH.") from exc
+    return text, boxes, conf, used_mode
 
-    stats.frames = 1
-    stats.ocr_frames = 1
-    full_text, _boxes = extract_words(data, config.min_conf)
-    question = full_text.strip()
-    print(f"Source : {config.image_path}")
-    print(f"Session : {session}")
-    print(f"Moteur : {backend.name} ({config.model}) mode={config.mode} langue_réponse={config.answer_lang}")
-    if not question:
-        print("Aucun texte détecté.")
-        return stats
 
-    parsed = parse_mcq(question)
-    kind = "qcm" if parsed else ("question" if is_question(question) else "texte")
-    stats.questions_detected = 1
-    print(f"\nTexte détecté ({kind}):\n{question}")
-    if parsed:
-        print("Options:")
-        for opt in parsed.get("options", []):
-            print(f"  {opt['key']}. {opt['text']}")
-
+def _ask_with_cache(backend: Any, text: str, cache: dict[str, str], stats: Stats) -> tuple[str, bool, int]:
+    ck = _cache_key(text)
+    if ck in cache:
+        stats.cache_hits += 1
+        return cache[ck], True, 0
     t0 = time.time()
-    try:
-        answer = backend.ask(question)
-    except Exception as exc:
-        stats.errors += 1
-        raise RuntimeError(f"Erreur LLM : {exc}") from exc
+    answer = backend.ask(text)
     latency_ms = int((time.time() - t0) * 1000)
+    cache[ck] = answer
     stats.answers += 1
     stats.total_latency_ms += latency_ms
-    print(f"\nRéponse:\n{answer}")
+    return answer, False, latency_ms
 
-    record = {
-        "ts": datetime.now(timezone.utc).isoformat(),
-        "session": session,
-        "source": config.image_path,
-        "backend": backend.name,
-        "model": config.model,
-        "mode": config.mode,
-        "question": question,
-        "answer": answer,
-        "cached": False,
-        "latency_ms": latency_ms,
-        "parsed_mcq": parsed,
-        "kind": kind,
-    }
+
+def _persist_record(config: Config, record: dict[str, Any]) -> None:
     if config.save_path:
         _save_record_jsonl(config.save_path, record)
     if config.db_path:
         _save_record_db(config.db_path, record)
+
+
+def _speak(text: str) -> None:
+    # best-effort, aucun crash si indisponible
+    import shutil, subprocess, sys
+    if not text:
+        return
+    cmd = None
+    if shutil.which("spd-say"):
+        cmd = ["spd-say", text[:400]]
+    elif sys.platform == "darwin" and shutil.which("say"):
+        cmd = ["say", text[:400]]
+    elif shutil.which("espeak"):
+        cmd = ["espeak", text[:400]]
+    if cmd:
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+
+def _analyze_single_image(image: Any, config: Config, session: str, backend: Any, stats: Stats, cache: dict[str, str], source_label: str, cv2: Any, pytesseract: Any) -> dict[str, Any] | None:
+    stats.frames += 1
+    stats.ocr_frames += 1
+    text, _boxes, conf, used_mode = _ocr_image(image, config, pytesseract)
+    if not text:
+        print(f"[{source_label}] Aucun texte détecté. (confiance={conf})")
+        return None
+    parsed = parse_mcq(text)
+    kind = "qcm" if parsed else ("question" if is_question(text) else "texte")
+    stats.questions_detected += 1 if kind in ("qcm", "question") else 0
+    print(f"\n[{source_label}] Texte détecté ({kind}, confiance={conf}, preprocess={used_mode}):\n{text}")
+    if parsed:
+        print("Options:")
+        for opt in parsed.get("options", []):
+            print(f"  {opt['key']}. {opt['text']}")
+    try:
+        answer, cached, latency_ms = _ask_with_cache(backend, text, cache, stats)
+    except Exception as exc:
+        stats.errors += 1
+        raise RuntimeError(f"Erreur LLM : {exc}") from exc
+    label = "RÉPONSE (cache)" if cached else "RÉPONSE"
+    print(f"\n{label}:\n{answer}")
+    if getattr(config, "speak", False):
+        _speak(answer)
+    record = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "session": session,
+        "source": source_label,
+        "backend": backend.name,
+        "model": config.model,
+        "mode": config.mode,
+        "question": text,
+        "answer": answer,
+        "cached": cached,
+        "latency_ms": latency_ms,
+        "parsed_mcq": parsed,
+        "kind": kind,
+        "confidence": conf,
+        "preprocess_used": used_mode,
+    }
+    _persist_record(config, record)
+    _save_cache(config.cache_path, cache)
+    return record
+
+
+def _load_image_from_clipboard(cv2: Any):
+    # Best-effort: try PIL ImageGrab (common on desktops). No hard dependency.
+    try:
+        from PIL import ImageGrab  # type: ignore
+        import numpy as np  # type: ignore
+    except Exception as exc:
+        raise RuntimeError("Mode presse-papiers indisponible (installe pillow: pip install pillow).") from exc
+    img = ImageGrab.grabclipboard()
+    if img is None:
+        raise RuntimeError("Presse-papiers vide ou ne contient pas d'image.")
+    if not hasattr(img, "save"):
+        # parfois une liste de chemins
+        if isinstance(img, list) and img:
+            return cv2.imread(str(img[0]))
+        raise RuntimeError("Le presse-papiers ne contient pas une image utilisable.")
+    import numpy as np  # type: ignore
+    arr = np.array(img.convert("RGB"))
+    return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+
+
+def _run_image_mode(config: Config, session: str, cv2: Any, pytesseract: Any) -> Stats:
+    backend = NoopBackend(config) if config.dry_run else build_backend(config)
+    stats = Stats()
+    cache = _load_cache(config.cache_path)
+
+    # collecte des images à traiter
+    sources: list[tuple[str, Any]] = []
+    if config.clipboard:
+        image = _load_image_from_clipboard(cv2)
+        sources.append(("clipboard", image))
+    elif config.batch_dir:
+        d = Path(config.batch_dir)
+        if not d.is_dir():
+            raise RuntimeError(f"Dossier batch introuvable: {config.batch_dir}")
+        exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
+        files = sorted([p for p in d.iterdir() if p.suffix.lower() in exts])
+        if not files:
+            raise RuntimeError(f"Aucune image trouvée dans: {config.batch_dir}")
+        for p in files:
+            img = cv2.imread(str(p))
+            if img is None:
+                print(f"[batch] Image illisible, ignorée: {p}")
+                stats.errors += 1
+                continue
+            sources.append((str(p), img))
+    else:
+        image = cv2.imread(config.image_path)
+        if image is None:
+            raise RuntimeError(f"Impossible de lire l'image: {config.image_path}")
+        sources.append((config.image_path, image))
+
+    print(f"Session : {session}")
+    print(f"Moteur : {backend.name} ({config.model}) mode={config.mode} langue_réponse={config.answer_lang}")
+    print(f"OCR    : moteur={config.ocr_engine} langue={config.lang} confiance_min={config.min_conf} preprocess={config.preprocess}")
+    if config.cache_path:
+        print(f"Cache  : {config.cache_path} ({len(cache)} entrées)")
+
+    for label, image in sources:
+        try:
+            _analyze_single_image(image, config, session, backend, stats, cache, label, cv2, pytesseract)
+        except Exception as exc:
+            stats.errors += 1
+            print(f"Erreur sur {label}: {exc}")
+
     print("\n" + stats.summary())
     return stats
 
@@ -190,8 +314,8 @@ def run(config: Config) -> Stats:
     screen_index = _parse_screen_source(config.source)
     session = config.session or datetime.now().strftime("session-%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
 
-    # Mode image unique
-    if config.image_path:
+    # Mode image unique / batch / clipboard
+    if config.image_path or config.batch_dir or config.clipboard:
         return _run_image_mode(config, session, cv2, pytesseract)
 
     def open_capture(source: str):
@@ -259,15 +383,17 @@ def run(config: Config) -> Stats:
     print(f"Source : {config.source}")
     print(f"Session : {session}")
     print(f"Moteur : {backend.name} ({config.model}) mode={config.mode} langue_réponse={config.answer_lang}")
-    print(f"OCR    : langue={config.lang} confiance_min={config.min_conf} saut_images={config.frame_skip}")
+    print(f"OCR    : moteur={config.ocr_engine} langue={config.lang} confiance_min={config.min_conf} saut_images={config.frame_skip} preprocess={config.preprocess}")
     if config.save_path:
         print(f"Journal : {config.save_path}")
     if config.db_path:
         print(f"Base   : {config.db_path}")
+    if config.cache_path:
+        print(f"Cache  : {config.cache_path}")
     print("Appuie sur 'q' pour quitter.")
 
     stats = Stats()
-    cache: dict[str, str] = {}
+    cache: dict[str, str] = _load_cache(config.cache_path)
     last_key = ""
     last_seen_at = 0.0
     last_question = ""
@@ -316,11 +442,12 @@ def run(config: Config) -> Stats:
             if stats.frames % config.frame_skip == 0:
                 stats.ocr_frames += 1
                 ocr_frame, offset = apply_roi(frame, roi)
-                gray = cv2.cvtColor(ocr_frame, cv2.COLOR_BGR2GRAY)
-                gray = cv2.GaussianBlur(gray, (3, 3), 0)
-                gray = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+                ocr_frame = rotate_image(ocr_frame, getattr(config, "rotate", 0))
                 try:
-                    data = pytesseract.image_to_data(gray, lang=config.lang, output_type=pytesseract.Output.DICT)
+                    text, boxes, conf, used_mode = ocr_best_effort(
+                        ocr_frame, pytesseract, config.lang, config.min_conf,
+                        preprocess=config.preprocess, auto_retry=getattr(config, "auto_retry_ocr", True),
+                    )
                 except pytesseract.TesseractNotFoundError as exc:
                     raise RuntimeError(
                         "Tesseract OCR introuvable. Installe-le et vérifie que `tesseract` est dans le PATH."
@@ -329,10 +456,10 @@ def run(config: Config) -> Stats:
                     stats.errors += 1
                     status = f"Erreur OCR : {exc}"
                     print(status)
-                    data = None
+                    text, boxes, conf, used_mode = "", [], 0.0, config.preprocess
 
-                if data is not None:
-                    text, boxes = extract_words(data, config.min_conf)
+                if True:
+                    # text/boxes/conf déjà calculés (best-effort)
                     for (x, y, w, h) in boxes:
                         cv2.rectangle(display, (x + offset[0], y + offset[1]), (x + offset[0] + w, y + offset[1] + h), (0, 200, 0), 1)
 
@@ -345,37 +472,28 @@ def run(config: Config) -> Stats:
                             last_question = text
                             stats.questions_detected += 1
                             parsed = parse_mcq(text)
-                            status = "Question détectée"
+                            status = f"Question détectée (conf={conf})"
                             print(f"\nQUESTION : {text}")
                             if parsed:
                                 opts = " ".join(f"[{o['key']}] {o['text']}" for o in parsed["options"])
                                 print(f"OPTIONS  : {opts}")
 
-                            ck = _cache_key(text)
-                            latency_ms = 0
-                            cached = ck in cache
-                            if cached:
-                                answer = cache[ck]
-                                stats.cache_hits += 1
-                                status = "Réponse (cache)"
-                                print(f"RÉPONSE (cache) : {answer}")
-                            else:
-                                t0 = time.time()
-                                try:
-                                    answer = backend.ask(text)
-                                    latency_ms = int((time.time() - t0) * 1000)
-                                    cache[ck] = answer
-                                    stats.answers += 1
-                                    stats.total_latency_ms += latency_ms
-                                    status = "Réponse prête"
-                                    print(f"RÉPONSE : {answer}")
-                                except Exception as exc:
-                                    stats.errors += 1
-                                    status = f"Erreur LLM : {exc}"
-                                    print(status)
-                                    answer = ""
+                            try:
+                                answer, cached, latency_ms = _ask_with_cache(backend, text, cache, stats)
+                            except Exception as exc:
+                                stats.errors += 1
+                                status = f"Erreur LLM : {exc}"
+                                print(status)
+                                answer = ""
+                                cached = False
+                                latency_ms = 0
 
                             if answer:
+                                status = "Réponse (cache)" if cached else "Réponse prête"
+                                label = "RÉPONSE (cache)" if cached else "RÉPONSE"
+                                print(f"{label} : {answer}")
+                                if getattr(config, "speak", False):
+                                    _speak(answer)
                                 last_answer = answer
                                 record = {
                                     "ts": datetime.now(timezone.utc).isoformat(),
@@ -389,11 +507,12 @@ def run(config: Config) -> Stats:
                                     "mode": config.mode,
                                     "cached": cached,
                                     "latency_ms": latency_ms,
+                                    "kind": "qcm" if parsed else "question",
+                                    "confidence": conf,
+                                    "preprocess_used": used_mode,
                                 }
-                                if config.save_path:
-                                    _save_record_jsonl(config.save_path, record)
-                                if config.db_path:
-                                    _save_record_db(config.db_path, record)
+                                _persist_record(config, record)
+                                _save_cache(config.cache_path, cache)
                                 if config.once:
                                     draw_label(display, [f"QuizRadar | {status}", f"Q : {last_question[:90]}", f"R : {last_answer[:90]}"])
                                     cv2.imshow("QuizRadar (q pour quitter)", display)
@@ -401,7 +520,7 @@ def run(config: Config) -> Stats:
                                     print(f"\nStatistiques : {stats.summary()}")
                                     return stats
                     elif text:
-                        status = "Texte détecté (pas une question)"
+                        status = f"Texte détecté (pas une question, conf={conf})"
 
             panel = [
                 f"QuizRadar | {status}",
@@ -427,5 +546,6 @@ def run(config: Config) -> Stats:
         if cap is not None:
             cap.release()
         cv2.destroyAllWindows()
+        _save_cache(config.cache_path, cache)
         print(f"Statistiques : {stats.summary()}")
     return stats

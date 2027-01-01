@@ -9,3 +9,6 @@ Thumbs.db
 quizradar_history.jsonl
 *.log
 
+.quizcache.json
+*.sqlite
+*.db
